@@ -29,7 +29,7 @@ class AirplaneAccessibilityService : AccessibilityService() {
 
         fun runManualTest(): Boolean {
             val service = instance ?: return false
-            service.executeAirplaneToggleSequence()
+            service.startSmartRecovery(forceRun = true)
             return true
         }
     }
@@ -49,13 +49,22 @@ class AirplaneAccessibilityService : AccessibilityService() {
     }
 
     private fun scheduleNetworkCheck() {
+        // P3起動後25秒待ってからチェック開始
         handler.postDelayed({
-            if (!isInternetAvailable()) {
-                executeAirplaneToggleSequence()
-            }
+            startSmartRecovery(forceRun = false)
         }, 25_000L)
     }
 
+    // 現在の機内モード状態をシステムから正確に取得（true = ON, false = OFF）
+    private fun isAirplaneModeOn(): Boolean {
+        return Settings.Global.getInt(
+            contentResolver,
+            Settings.Global.AIRPLANE_MODE_ON,
+            0
+        ) != 0
+    }
+
+    // モバイル通信（インターネット）が有効かチェック
     private fun isInternetAvailable(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val network = cm.activeNetwork ?: return false
@@ -64,34 +73,70 @@ class AirplaneAccessibilityService : AccessibilityService() {
                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    fun executeAirplaneToggleSequence() {
+    fun startSmartRecovery(forceRun: Boolean) {
+        // 1. まずモバイル通信できるかチェック（手動テスト時はスキップ）
+        if (!forceRun && isInternetAvailable()) {
+            // Yesの場合：何もしないで終了
+            return
+        }
+
+        // Noの場合：設定画面を開く
         val intent = Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         startActivity(intent)
 
-        // 1. 1.5秒後に機内モードをONにする
+        // 画面が開くのを1.5秒待ってから状態分岐
         handler.postDelayed({
-            toggleAirplaneSwitch()
-
-            // 2. 5秒後に機内モードをOFFに戻す
-            handler.postDelayed({
-                toggleAirplaneSwitch()
-
-                // 3. 1.5秒後に元の画面へ戻る
-                handler.postDelayed({
-                    performGlobalAction(GLOBAL_ACTION_BACK)
-                }, 1_500L)
-
-            }, 5_000L)
+            if (isAirplaneModeOn()) {
+                // 2. すでに機内モードがONの場合 -> OFFにして終了
+                ensureAirplaneModeState(targetOn = false) {
+                    finishAndGoBack()
+                }
+            } else {
+                // 3. 機内モードがOFFの場合 -> ONにして5秒待ち、再度OFFにして終了
+                ensureAirplaneModeState(targetOn = true) {
+                    handler.postDelayed({
+                        ensureAirplaneModeState(targetOn = false) {
+                            finishAndGoBack()
+                        }
+                    }, 5_000L)
+                }
+            }
         }, 1_500L)
     }
 
-    private fun toggleAirplaneSwitch() {
-        // 最新の画面情報を取得し直す
+    // 指定した状態（ONまたはOFF）になるまで確認し、必要ならリトライする処理
+    private fun ensureAirplaneModeState(targetOn: Boolean, retryCount: Int = 0, onComplete: () -> Unit) {
+        if (isAirplaneModeOn() == targetOn) {
+            // すでに目的の状態になっていれば完了
+            onComplete()
+            return
+        }
+
+        // まだ目的の状態になっていなければタップを実行
+        clickAirplaneSwitch()
+
+        // 1.2秒後に本当に切り替わったか確認（最大3回までリトライ）
+        handler.postDelayed({
+            if (isAirplaneModeOn() == targetOn || retryCount >= 3) {
+                onComplete()
+            } else {
+                ensureAirplaneModeState(targetOn, retryCount + 1, onComplete)
+            }
+        }, 1_200L)
+    }
+
+    private fun finishAndGoBack() {
+        handler.postDelayed({
+            performGlobalAction(GLOBAL_ACTION_BACK)
+        }, 1_000L)
+    }
+
+    private fun clickAirplaneSwitch() {
         val rootNode = windows.firstOrNull { it.isActive }?.root ?: rootInActiveWindow ?: return
 
-        // 方法A：画面内の「Switch（トグルスイッチ）」部品を直接探してクリック
+        // Switch部品を直接探してクリック
         val switchNode = findSwitchNode(rootNode)
         if (switchNode != null) {
             if (switchNode.isClickable) {
@@ -108,7 +153,7 @@ class AirplaneAccessibilityService : AccessibilityService() {
             }
         }
 
-        // 方法B：見つからない場合は「機内モード」のテキストから親を辿ってクリック
+        // 見つからない場合は「機内モード」の行をクリック
         val nodes = rootNode.findAccessibilityNodeInfosByText("機内モード")
         for (node in nodes) {
             var target: AccessibilityNodeInfo? = node
