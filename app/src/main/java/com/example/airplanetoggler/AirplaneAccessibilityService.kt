@@ -70,22 +70,45 @@ class AirplaneAccessibilityService : AccessibilityService() {
         }
         startActivity(intent)
 
+        // 1. 1.5秒後に機内モードをONにする
         handler.postDelayed({
-            clickAirplaneModeRow()
+            toggleAirplaneSwitch()
 
+            // 2. 5秒後に機内モードをOFFに戻す
             handler.postDelayed({
-                clickAirplaneModeRow()
+                toggleAirplaneSwitch()
 
+                // 3. 1.5秒後に元の画面へ戻る
                 handler.postDelayed({
                     performGlobalAction(GLOBAL_ACTION_BACK)
-                }, 1_000L)
+                }, 1_500L)
 
             }, 5_000L)
         }, 1_500L)
     }
 
-    private fun clickAirplaneModeRow() {
-        val rootNode = rootInActiveWindow ?: return
+    private fun toggleAirplaneSwitch() {
+        // 最新の画面情報を取得し直す
+        val rootNode = windows.firstOrNull { it.isActive }?.root ?: rootInActiveWindow ?: return
+
+        // 方法A：画面内の「Switch（トグルスイッチ）」部品を直接探してクリック
+        val switchNode = findSwitchNode(rootNode)
+        if (switchNode != null) {
+            if (switchNode.isClickable) {
+                switchNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                return
+            }
+            var parent = switchNode.parent
+            while (parent != null) {
+                if (parent.isClickable) {
+                    parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    return
+                }
+                parent = parent.parent
+            }
+        }
+
+        // 方法B：見つからない場合は「機内モード」のテキストから親を辿ってクリック
         val nodes = rootNode.findAccessibilityNodeInfosByText("機内モード")
         for (node in nodes) {
             var target: AccessibilityNodeInfo? = node
@@ -97,6 +120,18 @@ class AirplaneAccessibilityService : AccessibilityService() {
                 target = target.parent
             }
         }
+    }
+
+    private fun findSwitchNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.className?.toString()?.contains("Switch", ignoreCase = true) == true) {
+            return node
+        }
+        for (i in 0 until node.childCount) {
+            val found = findSwitchNode(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
